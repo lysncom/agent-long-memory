@@ -1,0 +1,5 @@
+{
+  "desktop": "~/agent-memory/long_memory.db",
+  "nas": "/data/agent-memory/long_memory.db",
+  "server": "/var/lib/agent-memory/long_memory.db"
+}
