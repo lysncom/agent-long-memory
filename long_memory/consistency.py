@@ -15,7 +15,7 @@ def check_consistency():
     if not LLM_KEY:
         return None
 
-    from db import get_conn
+    from .db import get_conn
     conn = get_conn()
     rows = conn.execute(
         "SELECT id, classification, topic, content, importance FROM memories "

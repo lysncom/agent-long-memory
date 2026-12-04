@@ -100,12 +100,6 @@ def _ensure_db(conn):
             content_hash TEXT DEFAULT ''
         );
         CREATE INDEX IF NOT EXISTS idx_mem_tier ON memories(tier);
-        CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
-            topic, content, tags,
-            content='memories',
-            content_rowid='id',
-            tokenize='unicode61'
-        );
         CREATE INDEX IF NOT EXISTS idx_mem_class_created ON memories(classification, created_at);
         CREATE INDEX IF NOT EXISTS idx_mem_source_created ON memories(source, created_at);
         CREATE INDEX IF NOT EXISTS idx_mem_archived ON memories(archived);
@@ -168,6 +162,28 @@ def _ensure_db(conn):
         );
     """)
 
+    # Prefer trigram tokenizer for CJK + substring matching; fall back to unicode61 on older SQLite builds.
+    fts_row = conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='memories_fts'").fetchone()
+    if fts_row is None:
+        try:
+            conn.execute("""
+                CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
+                    topic, content, tags,
+                    content='memories',
+                    content_rowid='id',
+                    tokenize='trigram'
+                )
+            """)
+        except sqlite3.OperationalError:
+            conn.execute("""
+                CREATE VIRTUAL TABLE IF NOT EXISTS memories_fts USING fts5(
+                    topic, content, tags,
+                    content='memories',
+                    content_rowid='id',
+                    tokenize='unicode61'
+                )
+            """)
+
 def get_conn():
     conn = sqlite3.connect(DB)
     conn.row_factory = sqlite3.Row
@@ -224,17 +240,10 @@ def _touch_accessed(memory_ids):
 # -- FTS5 重建（jieba 分词） --------------------------------------------
 
 def rebuild_fts():
-    """清空并重建 FTS5 索引（原始文本，unicode61 分词）"""
+    """Rebuild FTS5 index from active memories."""
     conn = get_conn()
-    conn.execute("DELETE FROM memories_fts")
-    rows = conn.execute(
-        "SELECT id, topic, content, tags FROM memories WHERE archived IS NULL OR archived = 0"
-    ).fetchall()
-    for r in rows:
-        conn.execute(
-            "INSERT INTO memories_fts (rowid, topic, content, tags) VALUES (?, ?, ?, ?)",
-            (r['id'], r['topic'], r['content'], r['tags'] or '')
-        )
+    conn.execute("INSERT INTO memories_fts(memories_fts) VALUES('rebuild')")
     conn.commit()
-    print(f"FTS5 重建完成: {len(rows)} 条记忆已索引")
+    total = conn.execute("SELECT COUNT(*) FROM memories").fetchone()[0]
+    print(f"FTS5 重建完成: {total} 条记忆已索引")
     conn.close()

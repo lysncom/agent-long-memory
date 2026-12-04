@@ -12,9 +12,9 @@
 """
 from .db import DB, get_conn, _touch_accessed, ALLOWED_CLASSIFICATIONS
 from .core import (
-    remember, search, list_categories,
-    remember_rule, update_memory, delete_memory, import_markdown,
-    _score,
+    remember, search, search_rows, list_categories,
+    remember_rule, update_memory, archive_memory, delete_memory, import_markdown,
+    compute_content_hash, _score,
 )
 from .search_more import inject, recent_changes, recent
 from .maintenance import decay, deduplicate, consolidate

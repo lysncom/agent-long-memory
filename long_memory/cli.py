@@ -3,7 +3,7 @@ import sys
 from .db import DB, get_conn, set_db_path
 from .core import (
     remember, search, list_categories, list_sources,
-    remember_rule, update_memory, delete_memory, import_markdown,
+    remember_rule, update_memory, archive_memory, delete_memory, import_markdown,
 )
 from .embedding import semantic_search
 from .search_more import inject, recent_changes, recent
@@ -72,13 +72,14 @@ def main():
         query = sys.argv[2]
         cat = get_opt('--category')
         src = get_opt('--source')
+        subj = get_opt('--subject')
         limit = int(get_opt('--limit', '10'))
         tier = get_opt('--tier')
         include_archived = '--include-archived' in sys.argv
         if '--semantic' in sys.argv:
             semantic_search(query, limit=limit, category=cat, source=src)
         else:
-            search(query, cat, src, limit, include_archived=include_archived, tier=tier)
+            search(query, cat, src, limit, include_archived=include_archived, tier=tier, subject=subj)
 
     elif action == 'recent':
         cat = get_opt('--category')
@@ -153,6 +154,12 @@ def main():
             update_memory(mid, **kwargs)
         else:
             print("❌ 请至少指定一个更新字段")
+
+    elif action == 'archive':
+        if len(sys.argv) < 3:
+            print("用法: archive <id>")
+            sys.exit(1)
+        archive_memory(int(sys.argv[2]))
 
     elif action == 'delete':
         if len(sys.argv) < 3:

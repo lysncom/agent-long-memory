@@ -16,13 +16,21 @@ _DEDUP_WINDOW_SECS = 60  # 1 分钟（默认 300）
 # -- PII 过滤正则 ------------------------------------------------------
 import re
 _PII_PATTERNS = [
-    (r'sk-[a-zA-Z0-9]{20,}', '[REDACTED-API-KEY]'),
-    (r'OPENAI_API_KEY[=:]\s*\S+', '[REDACTED-API-KEY]'),
-    (r'DEEPSEEK_API_KEY[=:]\s*\S+', '[REDACTED-API-KEY]'),
-    (r'Bearer\s+[a-zA-Z0-9\-_\.]{20,}', '[REDACTED-TOKEN]'),
-    (r'password[=:]\s*\S+', '[REDACTED-PASSWORD]'),
-    (r'secret[=:]\s*\S+', '[REDACTED-SECRET]'),
+    (r'\bsk-[a-zA-Z0-9_-]{20,}', '[REDACTED-API-KEY]'),
+    (r'\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}', '[REDACTED-TOKEN]'),
+    (r'\bgithub_pat_[A-Za-z0-9_]{20,}', '[REDACTED-TOKEN]'),
+    (r'\bAIza[0-9A-Za-z_-]{30,}', '[REDACTED-API-KEY]'),
+    (r'OPENAI_API_KEY[=:]\s*\S+', 'OPENAI_API_KEY=[REDACTED]'),
+    (r'DEEPSEEK_API_KEY[=:]\s*\S+', 'DEEPSEEK_API_KEY=[REDACTED]'),
+    (r'Bearer\s+[a-zA-Z0-9\-_\.=]{20,}', 'Bearer [REDACTED-TOKEN]'),
+    (r'password[=:]\s*\S+', 'password=[REDACTED]'),
+    (r'secret[=:]\s*\S+', 'secret=[REDACTED]'),
 ]
+
+
+def compute_content_hash(topic: str, content: str) -> str:
+    """Unified SHA-256 identity hash matching sync/memory_sync_core.py and skill scripts."""
+    return hashlib.sha256(((topic or '') + "\n" + (content or '')).encode('utf-8')).hexdigest()
 
 def _filter_pii(text: str) -> str:
     """移除敏感信息（API key、token、密码）"""
@@ -68,8 +76,8 @@ def remember(category, topic, content, tags='', importance=3, source='agent', ex
 
     conn = get_conn()
     try:
-        # SHA-256 去重: 5 分钟内相同 hash 跳过
-        content_hash = hashlib.sha256(content.encode()).hexdigest()
+        # SHA-256 去重: 窗口期内相同 hash 跳过
+        content_hash = compute_content_hash(topic, content)
         cutoff = (datetime.now() - timedelta(seconds=_DEDUP_WINDOW_SECS)).strftime('%Y-%m-%d %H:%M:%S')
         dup = conn.execute(
             "SELECT id FROM memories WHERE content_hash = ? AND created_at > ? LIMIT 1",
@@ -97,11 +105,7 @@ def remember(category, topic, content, tags='', importance=3, source='agent', ex
             (category, topic, content, tags, importance, source, expires_val, tier, subject, confidence, content_hash)
         )
         rid = conn.execute("SELECT last_insert_rowid()").fetchone()[0]
-        # 写入 FTS5（原始文本，FTS5 unicode61 自行分词）
-        conn.execute(
-            "INSERT INTO memories_fts (rowid, topic, content, tags) VALUES (?, ?, ?, ?)",
-            (rid, topic, content, tags)
-        )
+        conn.execute("INSERT INTO memories_fts(memories_fts) VALUES('rebuild')")
         conn.commit()
         tag_info = f" [{tags}]" if tags else ""
         exp_info = f" ⏰{expires_val}" if expires_val else ""
@@ -174,67 +178,100 @@ def _score(r, from_fts5=False):
     """向后兼容 — 旧代码继续使用"""
     return compute_memory_score(r, fts_bonus=10.0 if from_fts5 else 0.0)
 
-def search(query, category=None, source=None, limit=10, include_archived=False, tier=None):
+def search_rows(query, category=None, source=None, subject=None, limit=10, include_archived=False, tier=None):
+    """Structured search returning matching memory rows ordered by relevance score."""
     conn = get_conn()
     scored = {}  # {id: (row, score)}
+    terms = [t.strip() for t in str(query).split() if t.strip()]
+    if not terms:
+        terms = [str(query).strip()] if str(query).strip() else []
 
-    # 1) FTS5 搜索（原始文本 + BM25 排序）
-    # 清理 FTS5 特殊字符（hyphen、digits 等会破坏 MATCH 解析）
-    fts5_query = _clean_fts5_query(query)
-    try:
-        sql = """
-            SELECT m.* FROM memories m
-            JOIN memories_fts f ON m.id = f.rowid
-            WHERE memories_fts MATCH ?
-        """
-        params = [fts5_query]
-        if category:
-            sql += " AND m.classification = ?"
-            params.append(category)
-        if source:
-            sql += " AND m.source = ?"
-            params.append(source)
-        if not include_archived:
-            sql += " AND (m.archived IS NULL OR m.archived = 0)"
-        if tier:
-            sql += " AND m.tier = ?"
-            params.append(tier)
-        sql += " ORDER BY rank LIMIT ?"
-        params.append(limit * 2)
-        for r in conn.execute(sql, params).fetchall():
-            scored[r['id']] = (r, _score(r, from_fts5=True))
-    except Exception:
-        pass
+    # 1) FTS5 trigram / unicode61 search per qualifying term
+    for term in terms:
+        term_bytes = len(term.encode('utf-8'))
+        has_cjk = any('\u4e00' <= c <= '\u9fff' for c in term)
+        if term_bytes < 9 and (has_cjk or term_bytes < 3):
+            continue
+        fts5_query = f'"{_clean_fts5_query(term)}"'
+        try:
+            sql = """
+                SELECT m.* FROM memories m
+                JOIN memories_fts f ON m.id = f.rowid
+                WHERE memories_fts MATCH ?
+            """
+            params = [fts5_query]
+            if category:
+                sql += " AND m.classification = ?"
+                params.append(category)
+            if source:
+                sql += " AND m.source = ?"
+                params.append(source)
+            if subject:
+                sql += " AND m.subject = ?"
+                params.append(subject)
+            if not include_archived:
+                sql += " AND (m.archived IS NULL OR m.archived = 0)"
+            if tier:
+                sql += " AND m.tier = ?"
+                params.append(tier)
+            sql += " ORDER BY rank LIMIT ?"
+            params.append(limit * 3)
+            for r in conn.execute(sql, params).fetchall():
+                scored[r['id']] = (r, _score(r, from_fts5=True))
+        except Exception:
+            pass
 
-    # 2) LIKE 搜索（补充，仅FTS5不足时）
-    if len(scored) < limit:
-        sql = "SELECT * FROM memories WHERE (topic || ' ' || content) LIKE ?"
-        params = [f'%{query}%']
-        if category:
-            sql += " AND classification = ?"
-            params.append(category)
-        if source:
-            sql += " AND source = ?"
-            params.append(source)
-        if not include_archived:
-            sql += " AND (archived IS NULL OR archived = 0)"
-        if tier:
-            sql += " AND tier = ?"
-            params.append(tier)
-        sql += " ORDER BY importance DESC, created_at DESC LIMIT ?"
-        params.append(limit * 2)
-    
-        for r in conn.execute(sql, params).fetchall():
-            if r['id'] not in scored:
-                scored[r['id']] = (r, _score(r, from_fts5=False))
+    # 2) Multi-term AND LIKE search (handles short CJK <3 chars & multi-word queries)
+    sql = "SELECT * FROM memories WHERE 1=1"
+    params = []
+    for term in terms:
+        sql += " AND (topic || ' ' || content || ' ' || COALESCE(tags, '')) LIKE ?"
+        params.append(f'%{term}%')
+    if category:
+        sql += " AND classification = ?"
+        params.append(category)
+    if source:
+        sql += " AND source = ?"
+        params.append(source)
+    if subject:
+        sql += " AND subject = ?"
+        params.append(subject)
+    if not include_archived:
+        sql += " AND (archived IS NULL OR archived = 0)"
+    if tier:
+        sql += " AND tier = ?"
+        params.append(tier)
+    sql += " ORDER BY importance DESC, created_at DESC LIMIT ?"
+    params.append(limit * 3)
+
+    like_ids = set()
+    for r in conn.execute(sql, params).fetchall():
+        like_ids.add(r['id'])
+        if r['id'] not in scored:
+            scored[r['id']] = (r, _score(r, from_fts5=False))
+
+    # For multi-term queries, prioritize rows matching all terms via LIKE when available
+    if len(terms) > 1 and like_ids:
+        filtered = {mid: val for mid, val in scored.items() if mid in like_ids}
+        if filtered:
+            scored = filtered
 
     conn.close()
-    if scored:
-        _touch_accessed(list(scored.keys()))
-    if not scored:
+    sorted_items = sorted(scored.values(), key=lambda x: x[1], reverse=True)[:limit]
+    if sorted_items:
+        _touch_accessed([r['id'] for r, _ in sorted_items])
+    return sorted_items
+
+
+def search(query, category=None, source=None, limit=10, include_archived=False, tier=None, subject=None):
+    sorted_items = search_rows(
+        query, category=category, source=source, subject=subject,
+        limit=limit, include_archived=include_archived, tier=tier,
+    )
+    if not sorted_items:
         # 向量语义兜底：处理拼写错误、近义词等
         try:
-            from embedding import hybrid_search
+            from .embedding import hybrid_search
             vec_results = hybrid_search(query, limit=limit * 2, category=category, source=source)
             if vec_results:
                 print(f"🔮 FTS5 无结果，向量语义搜索「{query}」:")
@@ -255,8 +292,6 @@ def search(query, category=None, source=None, limit=10, include_archived=False, 
         print(f"📭 没有找到匹配「{query}」的记忆")
         return
 
-    # 按评分降序排列
-    sorted_items = sorted(scored.values(), key=lambda x: x[1], reverse=True)[:limit]
     for r, s in sorted_items:
         exp = f" ⏰{r['expires_at']}" if r['expires_at'] else ""
         arc = " 🗂️" if r['archived'] else ""
@@ -271,7 +306,7 @@ def search(query, category=None, source=None, limit=10, include_archived=False, 
             print(f"    标签: {r['tags']}")
         # 图谱关联
         try:
-            from graph import get_links
+            from .graph import get_links
             links = get_links(r['id'])
             related = []
             for lk in links['outgoing'][:2]:
@@ -342,18 +377,13 @@ def update_memory(mid, **kwargs):
         if fields:
             vals.append(mid)
             conn.execute(f"UPDATE memories SET {','.join(fields)}, updated_at=datetime('now','localtime') WHERE id=?", vals)
-            # 如果更新了 content，同步更新 content_hash 和 FTS5 索引
-            if 'content' in kwargs and kwargs['content'] is not None:
-                new_hash = hashlib.sha256(kwargs['content'].encode()).hexdigest()
-                conn.execute("UPDATE memories SET content_hash=? WHERE id=?", [new_hash, mid])
-                # 重新索引 FTS5（先删后插）
-                conn.execute("DELETE FROM memories_fts WHERE rowid=?", [mid])
-                row = conn.execute("SELECT topic, tags FROM memories WHERE id=?", [mid]).fetchone()
-                if row:
-                    conn.execute(
-                        "INSERT INTO memories_fts (rowid, topic, content, tags) VALUES (?, ?, ?, ?)",
-                        (mid, row['topic'], kwargs['content'], row['tags'] or '')
-                    )
+            # 如果更新了 topic 或 content，同步更新 content_hash 和 FTS5 索引
+            if ('content' in kwargs and kwargs['content'] is not None) or ('topic' in kwargs and kwargs['topic'] is not None):
+                updated_row = conn.execute("SELECT topic, content, tags FROM memories WHERE id=?", [mid]).fetchone()
+                if updated_row:
+                    new_hash = compute_content_hash(updated_row['topic'], updated_row['content'])
+                    conn.execute("UPDATE memories SET content_hash=? WHERE id=?", [new_hash, mid])
+                    conn.execute("INSERT INTO memories_fts(memories_fts) VALUES('rebuild')")
             conn.commit()
             print(f"✅ 已更新 [#{mid}]")
     finally:
@@ -380,6 +410,24 @@ def list_sources():
 def remember_rule(topic, content, importance=4, tags="rule", source="agent"):
     """快速记录规则类内容（remember-rule 的集成版本）"""
     return remember("rule", topic, content, tags=tags, importance=importance, source=source)
+
+
+def archive_memory(mid):
+    """Sync-safe soft archive (sets archived=1 instead of hard DELETE)."""
+    conn = get_conn()
+    try:
+        cur = conn.execute(
+            "UPDATE memories SET archived=1, updated_at=datetime('now','localtime') WHERE id=?",
+            [mid],
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    if cur.rowcount:
+        print(f"🗂️ 已软归档 [#{mid}]")
+        return True
+    print(f"❌ 无编号 #{mid} 的记忆")
+    return False
 
 
 def delete_memory(mid):

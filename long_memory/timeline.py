@@ -191,7 +191,7 @@ def show_related(mid, depth=1):
                 print(f"     {snippet}{'...' if r['content'] and len(r['content'])>80 else ''}")
 
     # 2) memory_links 图谱关联
-    from graph import get_links
+    from .graph import get_links
     links = get_links(mid)
     all_linked = set()
 

@@ -208,7 +208,7 @@ def hybrid_search(query: str, limit=10, category=None, source=None):
         fts_bonus = 5.0 if r.get('_fts_match') else 0.0
         vec_bonus = vec_score * 15.0
 
-        from core import compute_memory_score
+        from .core import compute_memory_score
         r['_hybrid_score'] = compute_memory_score(r, fts_bonus=fts_bonus, vec_bonus=vec_bonus)
         r['_confidence'] = r.get('confidence') or 0.7
         scored.append(r)
@@ -234,7 +234,7 @@ def _fts5_search(query: str, limit=10, category=None, source=None):
             where.append("source = ?")
             params.append(source)
 
-        from core import _clean_fts5_query
+        from .core import _clean_fts5_query
         fts5_query = _clean_fts5_query(query)
         sql = ("SELECT m.* FROM memories m JOIN memories_fts f ON m.id = f.rowid "
                f"WHERE memories_fts MATCH ? AND {' AND '.join(where)} ORDER BY rank LIMIT ?")
@@ -281,7 +281,7 @@ def semantic_search(query, limit=10, category=None, source=None):
         print(f"📭 语义搜索「{query}」无结果")
         return
 
-    from timeline import _show_timeline
+    from .timeline import _show_timeline
 
     print(f"🔮 向量语义搜索「{query}」(top {len(results)}):")
     for r in results:
